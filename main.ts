@@ -18,7 +18,7 @@ fs.cpSync(gameSrc, gameOut, { recursive: true });
 fs.cpSync(shotsSrc, shotsOut, { recursive: true });
 
 let dossier: unknown;
-dossier = await buildDossier(outputDir, { text_max_bytes: 262144 });
+dossier = await buildDossier(outputDir, { text_max_bytes: 163840 });
 
 const dossierPath = path.join(outputDir, "dossier.json");
 if (typeof dossier === "string") {
