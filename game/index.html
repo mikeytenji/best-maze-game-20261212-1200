@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lumen Labyrinth — Maze of the Golden Key</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <div class="brand"><span class="brand-mark">◆</span> LUMEN LABYRINTH</div>
+    <div id="hud"></div>
+  </header>
+  <main id="stage">
+    <canvas id="game" width="920" height="560"></canvas>
+    <aside id="side">
+      <div class="panel">
+        <h2>MAP</h2>
+        <canvas id="minimap" width="216" height="216"></canvas>
+        <div class="legend">
+          <span><i class="dot you"></i>You</span>
+          <span><i class="dot key"></i>Key</span>
+          <span><i class="dot exit"></i>Exit</span>
+          <span><i class="dot guard"></i>Guard</span>
+        </div>
+      </div>
+      <div class="panel quest">
+        <h2>QUEST</h2>
+        <p id="quest-text">Find the Golden Key, then reach the glowing gate.</p>
+        <div id="inventory"></div>
+      </div>
+      <div class="panel controls">
+        <h2>CONTROLS</h2>
+        <p><b>WASD / Arrows</b> move<br><b>Click</b> walk to a tile<br><b>Space</b> use wall-breaker<br><b>R</b> restart level</p>
+      </div>
+    </aside>
+    <div id="overlay"></div>
+  </main>
+  <footer>Wrong turns cost time and score. Guards steal time on touch. The gate opens only with the Golden Key.</footer>
+</div>
+<script src="maze-gen.js"></script>
+<script src="player.js"></script>
+<script src="map.js"></script>
+<script src="hud.js"></script>
+<script src="audio.js"></script>
+<script src="main.js"></script>
+</body>
+</html>
