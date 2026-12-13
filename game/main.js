@@ -1,587 +1,866 @@
-"use strict";
-(function () {
-  var canvas = document.getElementById("game");
-  var ctx = canvas.getContext("2d");
-  var mini = document.getElementById("minimap").getContext("2d");
-  var LEVELS = [
-    { cols: 11, rows: 8, time: 90, guards: 0, doors: 0 },
-    { cols: 13, rows: 9, time: 105, guards: 1, doors: 1 },
-    { cols: 15, rows: 10, time: 120, guards: 1, doors: 1 },
-    { cols: 17, rows: 11, time: 135, guards: 2, doors: 2 },
-    { cols: 19, rows: 12, time: 150, guards: 3, doors: 2 }
-  ];
-  var state = null;
-  var keysDown = {};
-  var lastTs = 0;
-  var flash = null;
+// Coral Circuit game state, level setup, input, update loop and the
+// deterministic screenshot states (?shot=1..4) used for the entry images.
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
 
-  function newGame() {
-    return {
-      level: 1, score: 0, lives: 3, steps: 0, totalSteps: 0,
-      timeLeft: 0, hasKey: false, compass: false, breaker: 0,
-      playing: false, won: false, bestDist: 9999, hurtCooldown: 0
-    };
-  }
+const G = {
+  mode: "title",
+  levelIdx: 0,
+  difficulty: 1,
+  score: 0,
+  lives: 3,
+  steps: 0,
+  gemsGot: 0,
+  combo: 1,
+  bestCombo: 1,
+  comboTimer: 0,
+  timeLeft: 0,
+  levelTimeTotal: 1,
+  levelElapsed: 0,
+  scoreAtLevelStart: 0,
+  gemsAtLevelStart: 0,
+  stepsAtLevelStart: 0,
+  hero: { x: 0, y: 0, cx: 0, cy: 0, face: 1, moving: false, tx: 0, ty: 0, speed: 6.5 },
+  moveQueue: [],
+  heldDirs: [],
+  dashCd: 0,
+  invuln: 0,
+  banner: "",
+  bannerT: 0,
+  popups: [],
+  particles: [],
+  trail: [],
+  levelScores: [],
+  levelStats: [],
+  lastStars: 3,
+  animTime: 0,
+  shot: 0,
+  teleportCd: 0
+};
 
-  function setupLevel(levelIdx, seedBase) {
-    var cfg = LEVELS[levelIdx];
-    var maze = MazeGen.generate(cfg.cols, cfg.rows, (seedBase || 20261212) + levelIdx * 7919);
-    var start = { x: 0, y: cfg.rows - 1 };
-    var exitSpot = MazeGen.farthest(maze, start.x, start.y, null);
-    var exit = { x: exitSpot.x, y: exitSpot.y };
-    var keySpot = MazeGen.farthest(maze, exit.x, exit.y, start);
-    // Keep the key away from both start and exit when possible.
-    if (MazeGen.distance(maze, start.x, start.y, keySpot.x, keySpot.y) < 4) {
-      keySpot = MazeGen.farthest(maze, start.x, start.y, exit);
-    }
-    var key = { x: keySpot.x, y: keySpot.y };
-    var rand = MazeGen.mulberry(999 + levelIdx * 131);
-    function randomCell(avoid) {
-      for (var tries = 0; tries < 200; tries++) {
-        var x = Math.floor(rand() * cfg.cols), y = Math.floor(rand() * cfg.rows);
-        var ok = true;
-        for (var i = 0; i < avoid.length; i++) {
-          if (avoid[i].x === x && avoid[i].y === y) ok = false;
-        }
-        if (ok && MazeGen.distance(maze, start.x, start.y, x, y) > 3) return { x: x, y: y };
-      }
-      return { x: cfg.cols - 1, y: 0 };
-    }
-    var compassItem = randomCell([start, exit, key]);
-    var breakerItem = randomCell([start, exit, key, compassItem]);
-    var doors = {};
-    var doorList = [];
-    for (var d = 0; d < cfg.doors; d++) {
-      var dc = randomCell([start, exit, key, compassItem, breakerItem].concat(doorList));
-      doors[dc.x + "," + dc.y] = true;
-      doorList.push(dc);
-    }
-    var guards = [];
-    for (var g = 0; g < cfg.guards; g++) {
-      var gc = randomCell([start, exit, key].concat(guards.map(function (o) { return { x: o.cx, y: o.cy }; })));
-      guards.push({
-        cx: gc.x, cy: gc.y, px: gc.x, py: gc.y, tx: gc.x, ty: gc.y,
-        moving: false, wait: rand() * 0.8, facing: 1
-      });
-    }
-    state.maze = maze;
-    state.cfg = cfg;
-    state.start = start;
-    state.exit = exit;
-    state.key = key;
-    state.keyTaken = false;
-    state.hasKey = false;
-    state.compassItem = compassItem; state.compassTaken = false;
-    state.breakerItem = breakerItem; state.breakerTaken = false;
-    state.doors = doors; state.doorList = doorList;
-    state.guards = guards;
-    state.player = PlayerCtl.create(start.x, start.y);
-    state.map = MiniMap.create(cfg.cols, cfg.rows);
-    MiniMap.reveal(state.map, start.x, start.y, 2);
-    state.timeLeft = cfg.time;
-    state.steps = 0;
-    state.bestDist = MazeGen.distance(maze, start.x, start.y, key.x, key.y);
-    state.hurtCooldown = 0;
-    flash = { text: "LEVEL " + state.level, until: performance.now() + 1400 };
-  }
+let L = null;
 
-  function startGame() {
-    state = newGame();
-    state.playing = true;
-    setupLevel(0);
-    GameAudio.unlock();
-    Hud.render(state);
-  }
-
-  function cellSize() {
-    return Math.min(canvas.width / state.cfg.cols, canvas.height / state.cfg.rows);
-  }
-  function origin() {
-    var cs = cellSize();
-    return {
-      x: (canvas.width - cs * state.cfg.cols) / 2,
-      y: (canvas.height - cs * state.cfg.rows) / 2,
-      cs: cs
-    };
-  }
-
-  function drawMaze(now) {
-    var o = origin(), cs = o.cs;
-    ctx.fillStyle = "#fdf6dd";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    var x, y;
-    for (y = 0; y < state.cfg.rows; y++) {
-      for (x = 0; x < state.cfg.cols; x++) {
-        ctx.fillStyle = (x + y) % 2 ? "#fdf6dd" : "#f9edcb";
-        ctx.fillRect(o.x + x * cs, o.y + y * cs, cs + 1, cs + 1);
+function setupLevel(index) {
+  const biome = LEVELS[index];
+  const diff = DIFFICULTIES[G.difficulty];
+  const maze = generateMaze(biome.cols, biome.rows, biome.seed);
+  const start = { x: 0, y: biome.rows - 1 };
+  const distAll = bfsDistances(maze, null, start.x, start.y);
+  const exit = farthestCell(distAll, new Set([cellKey(start.x, start.y)]));
+  let door = null;
+  let switchPos = null;
+  let keyPos = null;
+  if (biome.hasDoor) {
+    const solution = bfsPath(maze, null, start.x, start.y, exit.x, exit.y);
+    // Pick a door edge on the solution path whose closure really disconnects
+    // the exit (loop walls can otherwise let the hero walk around it),
+    // preferring an edge a little past halfway along the route.
+    const ideal = Math.max(2, Math.floor(solution.length * 0.55));
+    const edgeOrder = solution.map((cell, i) => i)
+      .sort((a, b) => Math.abs(a - ideal) - Math.abs(b - ideal));
+    let chosen = null;
+    for (let k = 0; k < edgeOrder.length; k++) {
+      const i = edgeOrder[k];
+      const before = i === 0 ? start : solution[i - 1];
+      const after = solution[i];
+      const trial = { ax: before.x, ay: before.y, bx: after.x, by: after.y, open: false };
+      const reachable = bfsDistances(maze, trial, start.x, start.y);
+      if (!reachable.has(cellKey(exit.x, exit.y))) {
+        chosen = { before: before, after: after, door: trial };
+        break;
       }
     }
-    // Exit gate of light.
-    var ex = o.x + (state.exit.x + 0.5) * cs, ey = o.y + (state.exit.y + 0.5) * cs;
-    var pulse = 0.75 + 0.25 * Math.sin(now / 220);
-    var grad = ctx.createRadialGradient(ex, ey, 2, ex, ey, cs * 1.5 * pulse);
-    grad.addColorStop(0, state.hasKey ? "rgba(34,211,238,0.95)" : "rgba(34,211,238,0.35)");
-    grad.addColorStop(1, "rgba(34,211,238,0)");
-    ctx.fillStyle = grad;
-    ctx.beginPath(); ctx.arc(ex, ey, cs * 1.5 * pulse, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = state.hasKey ? "#0891b2" : "#7dd3e8";
-    ctx.strokeStyle = "#17324a"; ctx.lineWidth = 3;
-    var gw = cs * 0.62, gh = cs * 0.8;
-    ctx.beginPath();
-    ctx.moveTo(ex - gw / 2, ey + gh / 2);
-    ctx.lineTo(ex - gw / 2, ey - gh / 6);
-    ctx.arc(ex, ey - gh / 6, gw / 2, Math.PI, 0);
-    ctx.lineTo(ex + gw / 2, ey + gh / 2);
-    ctx.closePath(); ctx.fill(); ctx.stroke();
-    ctx.fillStyle = "#ffffff";
-    ctx.font = "900 " + Math.round(cs * 0.3) + "px Verdana";
-    ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    ctx.fillText(state.hasKey ? "EXIT" : "🔒", ex, ey + cs * 0.12);
-    // Locked doors.
-    for (var i = 0; i < state.doorList.length; i++) {
-      var dc = state.doorList[i];
-      if (!state.doors[dc.x + "," + dc.y]) continue;
-      var dx = o.x + dc.x * cs, dy = o.y + dc.y * cs;
-      ctx.fillStyle = "#b45309";
-      ctx.fillRect(dx + 3, dy + 3, cs - 6, cs - 6);
-      ctx.strokeStyle = "#7c2d12"; ctx.lineWidth = 3;
-      ctx.strokeRect(dx + 3, dy + 3, cs - 6, cs - 6);
-      ctx.font = Math.round(cs * 0.5) + "px Verdana";
-      ctx.fillText("🔒", dx + cs / 2, dy + cs / 2 + 1);
+    if (!chosen) {
+      const before = ideal === 0 ? start : solution[ideal - 1];
+      const after = solution[ideal];
+      chosen = {
+        before: before, after: after,
+        door: { ax: before.x, ay: before.y, bx: after.x, by: after.y, open: false }
+      };
     }
-    // Items.
-    function item(cell, emoji, ring) {
-      var ix = o.x + (cell.x + 0.5) * cs, iy = o.y + (cell.y + 0.5) * cs;
-      var bobY = Math.sin(now / 300 + cell.x) * cs * 0.05;
-      ctx.beginPath();
-      ctx.fillStyle = ring;
-      ctx.arc(ix, iy + bobY, cs * 0.36, 0, Math.PI * 2); ctx.fill();
-      ctx.strokeStyle = "#17324a"; ctx.lineWidth = 2.5; ctx.stroke();
-      ctx.font = Math.round(cs * 0.46) + "px Verdana";
-      ctx.fillText(emoji, ix, iy + bobY + 1);
+    door = chosen.door;
+    const startSide = bfsDistances(maze, door, start.x, start.y);
+    const switchUsed = new Set([
+      cellKey(start.x, start.y), cellKey(exit.x, exit.y),
+      cellKey(chosen.before.x, chosen.before.y)
+    ]);
+    switchPos = farthestCell(startSide, switchUsed);
+    const exitSide = bfsDistances(maze, door, chosen.after.x, chosen.after.y);
+    const keyUsed = new Set([
+      cellKey(exit.x, exit.y), cellKey(chosen.after.x, chosen.after.y),
+      cellKey(start.x, start.y)
+    ]);
+    if (switchPos) keyUsed.add(cellKey(switchPos.x, switchPos.y));
+    keyPos = farthestCell(exitSide, keyUsed);
+    if (!keyPos || startSide.has(cellKey(keyPos.x, keyPos.y))) {
+      keyPos = farthestCell(distAll, keyUsed);
     }
-    if (!state.keyTaken) item(state.key, "🔑", "#ffd94d");
-    if (!state.compassTaken) item(state.compassItem, "🧭", "#bfdbfe");
-    if (!state.breakerTaken) item(state.breakerItem, "⛏", "#fed7aa");
-    // Walls.
-    ctx.strokeStyle = "#2b4a63";
-    ctx.lineWidth = Math.max(4, cs * 0.13);
-    ctx.lineCap = "round";
-    ctx.beginPath();
-    for (y = 0; y < state.cfg.rows; y++) {
-      for (x = 0; x < state.cfg.cols; x++) {
-        var cell = state.maze.at(x, y);
-        var px = o.x + x * cs, py = o.y + y * cs;
-        if (cell.walls.N) { ctx.moveTo(px, py); ctx.lineTo(px + cs, py); }
-        if (cell.walls.W) { ctx.moveTo(px, py); ctx.lineTo(px, py + cs); }
-        if (y === state.cfg.rows - 1 && cell.walls.S) { ctx.moveTo(px, py + cs); ctx.lineTo(px + cs, py + cs); }
-        if (x === state.cfg.cols - 1 && cell.walls.E) { ctx.moveTo(px + cs, py); ctx.lineTo(px + cs, py + cs); }
+  } else {
+    const used = new Set([cellKey(start.x, start.y), cellKey(exit.x, exit.y)]);
+    keyPos = farthestCell(distAll, used);
+  }
+  const special = new Set([
+    cellKey(start.x, start.y), cellKey(exit.x, exit.y), cellKey(keyPos.x, keyPos.y)
+  ]);
+  if (switchPos) special.add(cellKey(switchPos.x, switchPos.y));
+  if (door) {
+    special.add(cellKey(door.ax, door.ay));
+    special.add(cellKey(door.bx, door.by));
+  }
+  // Teleport pads both sit on the start side so they shortcut, never bypass.
+  const startSideDist = bfsDistances(maze, door, start.x, start.y);
+  const padCandidates = [];
+  startSideDist.forEach((d, k) => {
+    if (d >= 4 && !special.has(k)) {
+      const parts = k.split(",");
+      padCandidates.push({ x: Number(parts[0]), y: Number(parts[1]), d: d });
+    }
+  });
+  padCandidates.sort((a, b) => b.d - a.d);
+  const nearSpecial = (p) => {
+    let near = false;
+    special.forEach((k) => {
+      const parts = k.split(",");
+      if (Math.abs(p.x - Number(parts[0])) + Math.abs(p.y - Number(parts[1])) <= 1) near = true;
+    });
+    return near;
+  };
+  const padPool = padCandidates.filter((p) => !nearSpecial(p));
+  // A pad pair is only accepted if every mandatory target stays reachable
+  // with both pads treated as blocked, so a portal can never trap the route
+  // to the switch, the key or the exit.
+  const padsKeepRouteOpen = (pads) => {
+    const avoid = new Set(pads.map((p) => cellKey(p.x, p.y)));
+    const targets = [keyPos, exit];
+    if (switchPos) targets.push(switchPos);
+    const openDoor = door ? { ax: door.ax, ay: door.ay, bx: door.bx, by: door.by, open: true } : null;
+    return targets.every((t) =>
+      bfsPath(maze, openDoor, start.x, start.y, t.x, t.y, avoid) !== null);
+  };
+  let teleports = [];
+  for (let i = 0; i < padPool.length && teleports.length === 0; i++) {
+    for (let j = i + 1; j < padPool.length; j++) {
+      const a = padPool[i];
+      const b = padPool[j];
+      if (Math.abs(a.x - b.x) + Math.abs(a.y - b.y) < 6) continue;
+      const pair = [{ x: a.x, y: a.y }, { x: b.x, y: b.y }];
+      if (padsKeepRouteOpen(pair)) {
+        teleports = pair;
+        break;
       }
     }
-    ctx.stroke();
-    // Compass arrow toward the current goal.
-    if (state.compass) {
-      var goal = state.hasKey ? state.exit : state.key;
-      var gx = o.x + (goal.x + 0.5) * cs, gy = o.y + (goal.y + 0.5) * cs;
-      var hx = o.x + (state.player.px + 0.5) * cs, hy = o.y + (state.player.py + 0.5) * cs;
-      var ang = Math.atan2(gy - hy, gx - hx);
-      ctx.save();
-      ctx.translate(hx, hy - cs * 0.62);
-      ctx.rotate(ang);
-      ctx.fillStyle = "#e05a33";
-      ctx.beginPath();
-      ctx.moveTo(cs * 0.3, 0); ctx.lineTo(-cs * 0.18, -cs * 0.14); ctx.lineTo(-cs * 0.18, cs * 0.14);
-      ctx.closePath(); ctx.fill();
-      ctx.restore();
-    }
   }
-
-  function drawGuard(g, o) {
-    var cs = o.cs;
-    var x = o.x + (g.px + 0.5) * cs, y = o.y + (g.py + 0.5) * cs;
-    ctx.beginPath();
-    ctx.fillStyle = "#ef4444";
-    ctx.strokeStyle = "#7f1d1d"; ctx.lineWidth = 3;
-    ctx.arc(x, y, cs * 0.34, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-    ctx.fillStyle = "#fff";
-    ctx.beginPath();
-    ctx.arc(x - cs * 0.12, y - cs * 0.08, cs * 0.09, 0, Math.PI * 2);
-    ctx.arc(x + cs * 0.12, y - cs * 0.08, cs * 0.09, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = "#17324a";
-    ctx.beginPath();
-    ctx.arc(x - cs * 0.12 + g.facing * 2, y - cs * 0.08, cs * 0.045, 0, Math.PI * 2);
-    ctx.arc(x + cs * 0.12 + g.facing * 2, y - cs * 0.08, cs * 0.045, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = "#7f1d1d"; ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(x - cs * 0.16, y + cs * 0.18);
-    ctx.lineTo(x - cs * 0.05, y + cs * 0.1);
-    ctx.lineTo(x + cs * 0.05, y + cs * 0.18);
-    ctx.lineTo(x + cs * 0.16, y + cs * 0.1);
-    ctx.stroke();
-    // Little horn spikes.
-    ctx.fillStyle = "#7f1d1d";
-    ctx.beginPath();
-    ctx.moveTo(x - cs * 0.26, y - cs * 0.24); ctx.lineTo(x - cs * 0.34, y - cs * 0.48); ctx.lineTo(x - cs * 0.1, y - cs * 0.32);
-    ctx.moveTo(x + cs * 0.26, y - cs * 0.24); ctx.lineTo(x + cs * 0.34, y - cs * 0.48); ctx.lineTo(x + cs * 0.1, y - cs * 0.32);
-    ctx.fill();
-  }
-
-  function drawHero(o, now) {
-    var cs = o.cs, p = state.player;
-    var x = o.x + (p.px + 0.5) * cs;
-    var y = o.y + (p.py + 0.5) * cs + Math.sin(p.bob) * cs * 0.03;
-    // Shadow.
-    ctx.beginPath();
-    ctx.fillStyle = "rgba(23,50,74,0.25)";
-    ctx.ellipse(x, y + cs * 0.36, cs * 0.3, cs * 0.1, 0, 0, Math.PI * 2);
-    ctx.fill();
-    // Cloak body.
-    ctx.beginPath();
-    ctx.fillStyle = "#2f9e44";
-    ctx.strokeStyle = "#14532d"; ctx.lineWidth = 3;
-    ctx.moveTo(x, y - cs * 0.42);
-    ctx.quadraticCurveTo(x + cs * 0.36, y - cs * 0.1, x + cs * 0.3, y + cs * 0.36);
-    ctx.lineTo(x - cs * 0.3, y + cs * 0.36);
-    ctx.quadraticCurveTo(x - cs * 0.36, y - cs * 0.1, x, y - cs * 0.42);
-    ctx.fill(); ctx.stroke();
-    // Face.
-    ctx.beginPath();
-    ctx.fillStyle = "#ffe0b5";
-    ctx.arc(x, y - cs * 0.14, cs * 0.2, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-    ctx.fillStyle = "#17324a";
-    ctx.beginPath();
-    ctx.arc(x - cs * 0.07 + p.facing * 2, y - cs * 0.16, cs * 0.032, 0, Math.PI * 2);
-    ctx.arc(x + cs * 0.07 + p.facing * 2, y - cs * 0.16, cs * 0.032, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = "#17324a"; ctx.lineWidth = 2.5;
-    ctx.beginPath();
-    ctx.arc(x + p.facing * 2, y - cs * 0.08, cs * 0.07, 0.15 * Math.PI, 0.85 * Math.PI);
-    ctx.stroke();
-    // Lantern.
-    var lx = x + p.facing * cs * 0.36, ly = y + cs * 0.14 + Math.sin(now / 240) * 2;
-    var glow = ctx.createRadialGradient(lx, ly, 1, lx, ly, cs * 0.55);
-    glow.addColorStop(0, "rgba(255,217,77,0.85)");
-    glow.addColorStop(1, "rgba(255,217,77,0)");
-    ctx.fillStyle = glow;
-    ctx.beginPath(); ctx.arc(lx, ly, cs * 0.55, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = "#ffd94d";
-    ctx.strokeStyle = "#b45309"; ctx.lineWidth = 2.5;
-    ctx.fillRect(lx - cs * 0.09, ly - cs * 0.12, cs * 0.18, cs * 0.24);
-    ctx.strokeRect(lx - cs * 0.09, ly - cs * 0.12, cs * 0.18, cs * 0.24);
-    if (state.hasKey) {
-      ctx.font = Math.round(cs * 0.34) + "px Verdana";
-      ctx.textAlign = "center";
-      ctx.fillText("🔑", x - p.facing * cs * 0.34, y - cs * 0.3);
+  teleports.forEach((p) => special.add(cellKey(p.x, p.y)));
+  // Gems scattered on cells a fair swim from the start.
+  const rand = seededRng(biome.seed * 7 + 13);
+  const gemSpots = [];
+  distAll.forEach((d, k) => {
+    if (d >= 3 && !special.has(k)) {
+      const parts = k.split(",");
+      gemSpots.push({ x: Number(parts[0]), y: Number(parts[1]) });
     }
+  });
+  for (let i = gemSpots.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    const tmp = gemSpots[i];
+    gemSpots[i] = gemSpots[j];
+    gemSpots[j] = tmp;
   }
-
-  function render(now) {
-    if (!state || !state.maze) return;
-    drawMaze(now);
-    var o = origin();
-    for (var i = 0; i < state.guards.length; i++) drawGuard(state.guards[i], o);
-    drawHero(o, now);
-    if (flash && now < flash.until) {
-      ctx.fillStyle = "rgba(23,50,74,0.72)";
-      var w = 340, h = 74;
-      ctx.beginPath();
-      ctx.roundRect((canvas.width - w) / 2, 26, w, h, 18);
-      ctx.fill();
-      ctx.fillStyle = "#ffd94d";
-      ctx.font = "900 38px Verdana";
-      ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText(flash.text, canvas.width / 2, 26 + h / 2 + 2);
+  const gemColors = ["#ec4899", "#06b6d4", "#f59e0b", "#a855f7", "#22c55e", "#ef4444"];
+  const gems = gemSpots.slice(0, biome.gems).map((g, i) => ({
+    x: g.x, y: g.y, color: gemColors[i % gemColors.length], phase: i * 1.31
+  }));
+  // Crab sentries patrol between two cells on their own side of the door.
+  const sentries = [];
+  const sentrySpots = [];
+  distAll.forEach((d, k) => {
+    if (d >= 6 && !special.has(k)) {
+      const parts = k.split(",");
+      sentrySpots.push({ x: Number(parts[0]), y: Number(parts[1]), d: d });
     }
-    MiniMap.draw(mini, state.map, state.maze, {
-      player: state.player, key: state.key, keyTaken: state.keyTaken,
-      exit: state.exit, guards: state.guards
+  });
+  sentrySpots.sort((a, b) => b.d - a.d);
+  for (let i = 0; i < biome.sentries && sentrySpots.length > 0; i++) {
+    const spot = sentrySpots.splice(Math.floor(rand() * Math.min(6, sentrySpots.length)), 1)[0];
+    const local = bfsDistances(maze, door, spot.x, spot.y);
+    let target = spot;
+    let bestGap = -1;
+    local.forEach((d, k) => {
+      if (d >= 3 && d <= 6 && Math.abs(d - 4.5) > bestGap) {
+        bestGap = Math.abs(d - 4.5);
+        const parts = k.split(",");
+        target = { x: Number(parts[0]), y: Number(parts[1]) };
+      }
+    });
+    sentries.push({
+      x: spot.x, y: spot.y, cx: spot.x, cy: spot.y,
+      home: { x: spot.x, y: spot.y }, target: target,
+      path: bfsPath(maze, door, spot.x, spot.y, target.x, target.y) || [],
+      face: Math.floor(rand() * 4), phase: i * 2.17, alert: false, spotTimer: 0,
+      speed: (1.05 + index * 0.12) * diff.sentryMul
     });
   }
+  L = {
+    biome: biome, maze: maze, start: start, exit: exit, door: door,
+    switchPos: switchPos, keyPos: keyPos, hasKey: false,
+    teleports: teleports, gems: gems, sentries: sentries,
+    visited: new Set(), gemsThisLevel: 0
+  };
+  G.hero.x = start.x;
+  G.hero.y = start.y;
+  G.hero.cx = start.x;
+  G.hero.cy = start.y;
+  G.hero.face = 1;
+  G.hero.moving = false;
+  G.moveQueue = [];
+  G.timeLeft = Math.round(biome.time * diff.timeMul);
+  G.levelTimeTotal = G.timeLeft;
+  G.levelElapsed = 0;
+  G.scoreAtLevelStart = G.score;
+  G.gemsAtLevelStart = G.gemsGot;
+  G.stepsAtLevelStart = G.steps;
+  G.combo = 1;
+  G.comboTimer = 0;
+  G.dashCd = 0;
+  G.invuln = 0;
+  G.teleportCd = 0;
+  G.trail = [];
+  markVisited(start.x, start.y);
+}
 
-  function onEnterCell() {
-    var p = state.player;
-    state.steps++; state.totalSteps++;
-    MiniMap.reveal(state.map, p.cx, p.cy, 2);
-    GameAudio.step();
-    // Wrong-turn cost: moving away from the goal burns score and time.
-    var goal = state.hasKey ? state.exit : state.key;
-    var dist = MazeGen.distance(state.maze, p.cx, p.cy, goal.x, goal.y);
-    if (dist > state.bestDist) {
-      state.score = Math.max(0, state.score - 5);
-      state.timeLeft = Math.max(0, state.timeLeft - 0.6);
-    } else if (dist < state.bestDist) {
-      state.bestDist = dist;
-      state.score += 2;
+function markVisited(cx, cy) {
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      if (Math.abs(dx) + Math.abs(dy) > 2) continue;
+      const cell = mazeCell(L.maze, cx + dx, cy + dy);
+      if (cell) L.visited.add(cellKey(cx + dx, cy + dy));
     }
-    if (!state.keyTaken && p.cx === state.key.x && p.cy === state.key.y) {
-      state.keyTaken = true; state.hasKey = true;
-      state.score += 250;
-      state.bestDist = MazeGen.distance(state.maze, p.cx, p.cy, state.exit.x, state.exit.y);
-      // The Golden Key also unlocks every barred door on this level.
-      state.doors = {};
-      flash = { text: "KEY FOUND! 🔑", until: performance.now() + 1500 };
-      GameAudio.key();
-    }
-    if (!state.compassTaken && p.cx === state.compassItem.x && p.cy === state.compassItem.y) {
-      state.compassTaken = true; state.compass = true; state.score += 100;
-      flash = { text: "COMPASS! 🧭", until: performance.now() + 1300 };
-      GameAudio.item();
-    }
-    if (!state.breakerTaken && p.cx === state.breakerItem.x && p.cy === state.breakerItem.y) {
-      state.breakerTaken = true; state.breaker += 1; state.score += 100;
-      flash = { text: "WALL-BREAKER! ⛏", until: performance.now() + 1300 };
-      GameAudio.item();
-    }
-    if (p.cx === state.exit.x && p.cy === state.exit.y) {
-      if (state.hasKey) {
-        state.score += 500 + Math.round(state.timeLeft) * 5;
-        if (state.level >= 5) {
-          state.playing = false; state.won = true;
-          GameAudio.win();
-          Hud.render(state);
-          Hud.showWin(state, startGame);
-        } else {
-          state.level++;
-          GameAudio.level();
-          setupLevel(state.level - 1);
-        }
-      } else {
-        flash = { text: "LOCKED — FIND THE KEY 🔑", until: performance.now() + 1400 };
-        GameAudio.bump();
-      }
-    }
-    Hud.render(state);
   }
+}
 
-  function useBreaker() {
-    if (!state.playing || state.breaker <= 0 || state.player.moving) return;
-    var p = state.player;
-    var cell = state.maze.at(p.cx, p.cy);
-    var order = p.facing > 0 ? ["E", "N", "S", "W"] : ["W", "N", "S", "E"];
-    var opp = { N: "S", S: "N", E: "W", W: "E" };
-    var delta = { N: [0, -1], S: [0, 1], E: [1, 0], W: [-1, 0] };
-    for (var i = 0; i < order.length; i++) {
-      var dir = order[i];
-      var nx = p.cx + delta[dir][0], ny = p.cy + delta[dir][1];
-      var nb = state.maze.at(nx, ny);
-      if (nb && cell.walls[dir]) {
-        cell.walls[dir] = false;
-        nb.walls[opp[dir]] = false;
-        state.breaker--;
-        state.score += 40;
-        flash = { text: "WALL BROKEN! ⛏", until: performance.now() + 1200 };
-        GameAudio.breakWall();
-        Hud.render(state);
+function showBanner(text) {
+  G.banner = text;
+  G.bannerT = 2.4;
+}
+
+function addPopup(cellX, cellY, text, color, size, dyCells) {
+  const c = cellCenter(cellX, cellY);
+  G.popups.push({
+    x: c.x, y: c.y - c.t * 0.55 + (dyCells || 0) * c.t,
+    text: text, color: color || "#fde047", size: size || 30, life: 1.25
+  });
+}
+
+function burstParticles(cellX, cellY, colors, count) {
+  const c = cellCenter(cellX, cellY);
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 40 + Math.random() * 130;
+    G.particles.push({
+      x: c.x, y: c.y,
+      vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed - 60,
+      size: 4 + Math.random() * 7,
+      color: colors[i % colors.length],
+      life: 0.9, maxLife: 0.9, star: i % 3 === 0, rot: Math.random() * 3
+    });
+  }
+}
+
+function awardPoints(base, cellX, cellY, label) {
+  const points = Math.round(base * DIFFICULTIES[G.difficulty].scoreMul);
+  G.score += points;
+  addPopup(cellX, cellY, (label || "+") + points, "#fde047", 32);
+  return points;
+}
+
+function startRun() {
+  G.score = 0;
+  G.steps = 0;
+  G.gemsGot = 0;
+  G.combo = 1;
+  G.bestCombo = 1;
+  G.lives = DIFFICULTIES[G.difficulty].lives;
+  G.levelIdx = 0;
+  G.levelScores = [];
+  G.levelStats = [];
+  G.popups = [];
+  G.particles = [];
+  setupLevel(0);
+  G.mode = "play";
+  showBanner("WORLD 1 · CORAL REEF");
+  playClickSound();
+}
+
+function restartLevel() {
+  G.score = G.scoreAtLevelStart;
+  G.gemsGot = G.gemsAtLevelStart;
+  G.steps = G.stepsAtLevelStart;
+  setupLevel(G.levelIdx);
+  G.mode = "play";
+  showBanner("TRY AGAIN!");
+}
+
+function completeLevel() {
+  const bonus = Math.round(G.timeLeft) * 10 + G.lives * 100;
+  G.score += bonus;
+  const gained = G.score - G.scoreAtLevelStart;
+  G.levelScores[G.levelIdx] = gained;
+  G.levelStats[G.levelIdx] = {
+    gems: L.gemsThisLevel,
+    steps: G.steps - G.stepsAtLevelStart,
+    timeUsed: G.levelElapsed,
+    bonus: bonus
+  };
+  const gemFrac = L.gemsThisLevel / Math.max(1, LEVELS[G.levelIdx].gems);
+  G.lastStars = 1 + (gemFrac >= 0.6 ? 1 : 0) + (G.timeLeft > G.levelTimeTotal * 0.3 ? 1 : 0);
+  burstParticles(G.hero.cx, G.hero.cy, ["#facc15", "#2dd4bf", "#f472b6", "#ffffff"], 42);
+  playWinSound();
+  G.mode = "leveldone";
+}
+
+function loseLife(reason) {
+  G.lives--;
+  G.combo = 1;
+  playCaughtSound();
+  if (G.lives <= 0) {
+    G.levelScores[G.levelIdx] = Math.max(0, G.score - G.scoreAtLevelStart);
+    G.levelStats[G.levelIdx] = {
+      gems: L.gemsThisLevel,
+      steps: G.steps - G.stepsAtLevelStart,
+      timeUsed: G.levelElapsed,
+      bonus: 0
+    };
+    G.mode = "gameover";
+    return;
+  }
+  showBanner(reason);
+  G.hero.x = L.start.x;
+  G.hero.y = L.start.y;
+  G.hero.cx = L.start.x;
+  G.hero.cy = L.start.y;
+  G.hero.moving = false;
+  G.moveQueue = [];
+  G.invuln = 2.5;
+  G.timeLeft = Math.max(15, G.timeLeft - 10);
+  markVisited(L.start.x, L.start.y);
+}
+
+function onEnterCell(cx, cy) {
+  markVisited(cx, cy);
+  const gemIndex = L.gems.findIndex((g) => g.x === cx && g.y === cy);
+  if (gemIndex >= 0) {
+    L.gems.splice(gemIndex, 1);
+    L.gemsThisLevel++;
+    G.gemsGot++;
+    if (G.comboTimer > 0) G.combo = Math.min(5, G.combo + 1);
+    else G.combo = 1;
+    G.bestCombo = Math.max(G.bestCombo, G.combo);
+    G.comboTimer = 4;
+    awardPoints(100 * G.combo, cx, cy, G.combo > 1 ? "COMBO +" : "+");
+    burstParticles(cx, cy, ["#f472b6", "#facc15", "#67e8f9"], 16);
+    playGemSound(G.combo);
+  }
+  if (L.switchPos && L.door && !L.door.open && cx === L.switchPos.x && cy === L.switchPos.y) {
+    L.door.open = true;
+    showBanner("GATE OPEN!");
+    awardPoints(150, cx, cy, "+");
+    burstParticles(cx, cy, ["#4ade80", "#facc15", "#ffffff"], 24);
+    playSwitchSound();
+  }
+  if (!L.hasKey && L.keyPos && cx === L.keyPos.x && cy === L.keyPos.y) {
+    L.hasKey = true;
+    showBanner("KEY FOUND!");
+    awardPoints(250, cx, cy, "+");
+    burstParticles(cx, cy, ["#facc15", "#f59e0b", "#ffffff"], 30);
+    playKeySound();
+  }
+  if (G.teleportCd <= 0 && L.teleports.length === 2) {
+    const padIndex = L.teleports.findIndex((p) => p.x === cx && p.y === cy);
+    if (padIndex >= 0) {
+      const other = L.teleports[1 - padIndex];
+      burstParticles(cx, cy, ["#e879f9", "#67e8f9", "#ffffff"], 20);
+      G.hero.x = other.x;
+      G.hero.y = other.y;
+      G.hero.cx = other.x;
+      G.hero.cy = other.y;
+      G.hero.moving = false;
+      G.moveQueue = [];
+      G.teleportCd = 1.2;
+      markVisited(other.x, other.y);
+      burstParticles(other.x, other.y, ["#e879f9", "#67e8f9", "#ffffff"], 20);
+      showBanner("PORTAL!");
+      playTeleportSound();
+      return;
+    }
+  }
+  if (cx === L.exit.x && cy === L.exit.y) {
+    if (L.hasKey) completeLevel();
+    else {
+      showBanner("LOCKED! FIND THE KEY");
+      playCaughtSound();
+    }
+  }
+}
+
+function tryMoveHero(dir) {
+  G.hero.face = dir;
+  if (G.hero.moving) return false;
+  if (!canStep(L.maze, L.door, G.hero.cx, G.hero.cy, dir)) return false;
+  G.hero.tx = G.hero.cx + DIRS[dir].x;
+  G.hero.ty = G.hero.cy + DIRS[dir].y;
+  G.hero.moving = true;
+  G.hero.speed = 6.5;
+  G.steps++;
+  playStepSound();
+  return true;
+}
+
+function tryDash() {
+  if (G.mode !== "play" || G.dashCd > 0 || G.hero.moving) return;
+  const dir = G.hero.face;
+  let steps = 0;
+  let cx = G.hero.cx;
+  let cy = G.hero.cy;
+  while (steps < 2 && canStep(L.maze, L.door, cx, cy, dir)) {
+    cx += DIRS[dir].x;
+    cy += DIRS[dir].y;
+    steps++;
+  }
+  if (steps === 0) return;
+  G.hero.tx = cx;
+  G.hero.ty = cy;
+  G.hero.moving = true;
+  G.hero.speed = 13;
+  G.steps += steps;
+  G.dashCd = 1.2;
+  burstParticles(G.hero.cx, G.hero.cy, ["#67e8f9", "#ffffff", "#facc15"], 14);
+  playDashSound();
+}
+
+function sentrySeesHero(sentry) {
+  const hx = Math.round(G.hero.x);
+  const hy = Math.round(G.hero.y);
+  const sx = Math.round(sentry.x);
+  const sy = Math.round(sentry.y);
+  if (hx === sx && hy === sy) return true;
+  const d = DIRS[sentry.face];
+  let cx = sx;
+  let cy = sy;
+  for (let i = 0; i < 3; i++) {
+    if (!canStep(L.maze, L.door, cx, cy, sentry.face)) return false;
+    cx += d.x;
+    cy += d.y;
+    if (cx === hx && cy === hy) return true;
+  }
+  return false;
+}
+
+function updateSentries(dt) {
+  L.sentries.forEach((s) => {
+    if (s.path.length === 0) {
+      const dest = (s.cx === s.home.x && s.cy === s.home.y) ? s.target : s.home;
+      s.path = bfsPath(L.maze, L.door, s.cx, s.cy, dest.x, dest.y) || [];
+      if (s.path.length === 0) {
+        s.face = (s.face + 1) % 4;
         return;
       }
     }
-  }
-
-  function updateGuards(dt) {
-    var dirs = ["N", "E", "S", "W"];
-    var delta = { N: [0, -1], S: [0, 1], E: [1, 0], W: [-1, 0] };
-    for (var i = 0; i < state.guards.length; i++) {
-      var g = state.guards[i];
-      if (g.moving) {
-        var dx = g.tx - g.px, dy = g.ty - g.py;
-        var dist = Math.sqrt(dx * dx + dy * dy);
-        var step = 2.1 * dt;
-        if (dist <= step) {
-          g.px = g.tx; g.py = g.ty; g.cx = g.tx; g.cy = g.ty;
-          g.moving = false; g.wait = 0.25 + Math.random() * 0.5;
-        } else {
-          g.px += (dx / dist) * step;
-          g.py += (dy / dist) * step;
+    const next = s.path[0];
+    const dx = next.x - s.x;
+    const dy = next.y - s.y;
+    const dist = Math.hypot(dx, dy);
+    const step = s.speed * dt;
+    if (Math.abs(dx) > Math.abs(dy)) s.face = dx > 0 ? 1 : 3;
+    else if (dy !== 0) s.face = dy > 0 ? 2 : 0;
+    if (dist <= step) {
+      s.x = next.x;
+      s.y = next.y;
+      s.cx = next.x;
+      s.cy = next.y;
+      s.path.shift();
+    } else {
+      s.x += dx / dist * step;
+      s.y += dy / dist * step;
+    }
+    const touching = Math.hypot(s.x - G.hero.x, s.y - G.hero.y) < 0.55;
+    s.alert = touching || sentrySeesHero(s);
+    if (G.invuln <= 0 && G.mode === "play") {
+      if (touching) {
+        loseLife("CAUGHT BY A CRAB!");
+      } else if (s.alert) {
+        s.spotTimer += dt;
+        if (s.spotTimer > 0.55) {
+          s.spotTimer = 0;
+          loseLife("SPOTTED! -1 LIFE");
         }
       } else {
-        g.wait -= dt;
-        if (g.wait <= 0) {
-          var cell = state.maze.at(g.cx, g.cy);
-          var open = dirs.filter(function (d) { return !cell.walls[d]; });
-          // Guards drift toward the hero when close, wander otherwise.
-          var heroDist = Math.abs(state.player.cx - g.cx) + Math.abs(state.player.cy - g.cy);
-          var choice = null;
-          if (heroDist <= 5) {
-            var best = 999;
-            for (var j = 0; j < open.length; j++) {
-              var nx = g.cx + delta[open[j]][0], ny = g.cy + delta[open[j]][1];
-              var dd = MazeGen.distance(state.maze, nx, ny, state.player.cx, state.player.cy);
-              if (dd < best) { best = dd; choice = open[j]; }
-            }
-          }
-          if (!choice && open.length) choice = open[Math.floor(Math.random() * open.length)];
-          if (choice) {
-            g.tx = g.cx + delta[choice][0];
-            g.ty = g.cy + delta[choice][1];
-            if (delta[choice][0] !== 0) g.facing = delta[choice][0];
-            g.moving = true;
-          } else {
-            g.wait = 0.4;
-          }
-        }
-      }
-      // Touch penalty.
-      var pdx = state.player.px - g.px, pdy = state.player.py - g.py;
-      if (state.hurtCooldown <= 0 && pdx * pdx + pdy * pdy < 0.3) {
-        state.hurtCooldown = 2;
-        state.lives--;
-        state.timeLeft = Math.max(0, state.timeLeft - 8);
-        state.score = Math.max(0, state.score - 150);
-        flash = { text: "GUARD HIT! -8s ♥", until: performance.now() + 1400 };
-        GameAudio.hurt();
-        if (state.lives <= 0) {
-          state.lives = 3;
-          state.score = Math.max(0, state.score - 300);
-          setupLevel(state.level - 1);
-          flash = { text: "LEVEL RESTARTED", until: performance.now() + 1500 };
-        }
-        Hud.render(state);
+        s.spotTimer = Math.max(0, s.spotTimer - dt * 2);
       }
     }
-  }
+  });
+}
 
-  function heldDir() {
-    if (keysDown.ArrowUp || keysDown.KeyW) return "N";
-    if (keysDown.ArrowDown || keysDown.KeyS) return "S";
-    if (keysDown.ArrowLeft || keysDown.KeyA) return "W";
-    if (keysDown.ArrowRight || keysDown.KeyD) return "E";
-    return null;
+function updateGame(dt) {
+  if (G.bannerT > 0) G.bannerT -= dt;
+  G.popups.forEach((p) => { p.y -= dt * 42; p.life -= dt; });
+  G.popups = G.popups.filter((p) => p.life > 0);
+  G.particles.forEach((p) => {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 190 * dt;
+    p.rot += dt * 5;
+    p.life -= dt;
+  });
+  G.particles = G.particles.filter((p) => p.life > 0);
+  if (G.mode !== "play") return;
+  G.levelElapsed += dt;
+  G.timeLeft -= dt;
+  if (G.timeLeft <= 0) {
+    G.timeLeft = 0;
+    loseLife("TIME UP! -1 LIFE");
+    if (G.mode === "play") G.timeLeft = Math.max(G.timeLeft, 45);
+    return;
   }
+  if (G.comboTimer > 0) {
+    G.comboTimer -= dt;
+    if (G.comboTimer <= 0) G.combo = 1;
+  }
+  if (G.dashCd > 0) G.dashCd -= dt;
+  if (G.invuln > 0) G.invuln -= dt;
+  if (G.teleportCd > 0) G.teleportCd -= dt;
+  // Hero movement toward the target cell.
+  if (G.hero.moving) {
+    const dx = G.hero.tx - G.hero.x;
+    const dy = G.hero.ty - G.hero.y;
+    const dist = Math.hypot(dx, dy);
+    const step = G.hero.speed * dt;
+    if (dist <= step) {
+      G.hero.x = G.hero.tx;
+      G.hero.y = G.hero.ty;
+      G.hero.cx = G.hero.tx;
+      G.hero.cy = G.hero.ty;
+      G.hero.moving = false;
+      onEnterCell(G.hero.cx, G.hero.cy);
+    } else {
+      G.hero.x += dx / dist * step;
+      G.hero.y += dy / dist * step;
+    }
+    const c = cellCenter(G.hero.x, G.hero.y);
+    G.trail.push({ x: c.x - DIRS[G.hero.face].x * c.t * 0.3, y: c.y + c.t * 0.18 });
+    if (G.trail.length > 14) G.trail.shift();
+  } else if (G.moveQueue.length > 0) {
+    const next = G.moveQueue[0];
+    const dir = DIRS.findIndex((d) => G.hero.cx + d.x === next.x && G.hero.cy + d.y === next.y);
+    if (dir >= 0 && tryMoveHero(dir)) G.moveQueue.shift();
+    else G.moveQueue = [];
+  } else if (G.heldDirs.length > 0) {
+    tryMoveHero(G.heldDirs[G.heldDirs.length - 1]);
+  }
+  updateSentries(dt);
+}
 
-  function update(dt) {
-    if (!state.playing) return;
-    state.timeLeft -= dt;
-    state.hurtCooldown = Math.max(0, state.hurtCooldown - dt);
-    if (state.timeLeft <= 0) {
-      state.lives--;
-      if (state.lives <= 0) state.lives = 3;
-      state.score = Math.max(0, state.score - 200);
-      setupLevel(state.level - 1);
-      flash = { text: "TIME UP — RETRY!", until: performance.now() + 1500 };
-      GameAudio.hurt();
-      Hud.render(state);
+function drawScene() {
+  const biome = LEVELS[G.levelIdx];
+  BUTTONS.length = 0;
+  drawBackground(biome, G.animTime);
+  drawBoard(biome, G.animTime);
+  drawSidePanels(biome);
+  drawTopHud(biome);
+  if (G.mode === "title") drawTitlePoster(G.animTime);
+  else if (G.mode === "pause") drawPauseScreen(G.animTime);
+  else if (G.mode === "leveldone") drawLevelCompleteScreen(G.animTime);
+  else if (G.mode === "win") drawEndScreen(G.animTime, true);
+  else if (G.mode === "gameover") drawEndScreen(G.animTime, false);
+}
+
+function handleButton(id) {
+  ensureAudio();
+  if (id.indexOf("difficulty-") === 0) {
+    G.difficulty = Number(id.split("-")[1]);
+    G.lives = DIFFICULTIES[G.difficulty].lives;
+    playClickSound();
+  } else if (id === "play" || id === "again") {
+    startRun();
+  } else if (id === "resume") {
+    G.mode = "play";
+    playClickSound();
+  } else if (id === "restart") {
+    restartLevel();
+  } else if (id === "next") {
+    if (G.levelIdx >= LEVELS.length - 1) {
+      G.mode = "win";
+      playWinSound();
+    } else {
+      G.levelIdx++;
+      setupLevel(G.levelIdx);
+      G.mode = "play";
+      showBanner("WORLD " + (G.levelIdx + 1) + " · " + LEVELS[G.levelIdx].name.toUpperCase());
+      playClickSound();
+    }
+  }
+}
+
+const KEY_DIRS = {
+  ArrowUp: 0, KeyW: 0, ArrowRight: 1, KeyD: 1,
+  ArrowDown: 2, KeyS: 2, ArrowLeft: 3, KeyA: 3
+};
+
+window.addEventListener("keydown", (event) => {
+  ensureAudio();
+  if (KEY_DIRS[event.code] !== undefined) {
+    event.preventDefault();
+    const dir = KEY_DIRS[event.code];
+    if (!G.heldDirs.includes(dir)) G.heldDirs.push(dir);
+    if (G.mode === "play") {
+      G.moveQueue = [];
+      tryMoveHero(dir);
+    }
+  } else if (event.code === "Space") {
+    event.preventDefault();
+    if (G.mode === "title") startRun();
+    else tryDash();
+  } else if (event.code === "Enter") {
+    if (G.mode === "title" || G.mode === "win" || G.mode === "gameover") startRun();
+    else if (G.mode === "leveldone") handleButton("next");
+  } else if (event.code === "KeyR") {
+    if (G.mode === "play" || G.mode === "pause") restartLevel();
+  } else if (event.code === "KeyP" || event.code === "Escape") {
+    if (G.mode === "play") G.mode = "pause";
+    else if (G.mode === "pause") G.mode = "play";
+  } else if (event.code === "KeyM") {
+    showBanner(toggleMute() ? "SOUND OFF" : "SOUND ON");
+  }
+});
+
+window.addEventListener("keyup", (event) => {
+  if (KEY_DIRS[event.code] !== undefined) {
+    G.heldDirs = G.heldDirs.filter((d) => d !== KEY_DIRS[event.code]);
+  }
+});
+
+canvas.addEventListener("click", (event) => {
+  ensureAudio();
+  const rect = canvas.getBoundingClientRect();
+  const mx = (event.clientX - rect.left) * 1280 / rect.width;
+  const my = (event.clientY - rect.top) * 800 / rect.height;
+  for (let i = BUTTONS.length - 1; i >= 0; i--) {
+    const b = BUTTONS[i];
+    if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) {
+      handleButton(b.id);
       return;
     }
-    var dir = heldDir();
-    if (!dir && state.player.clickTarget) {
-      if (state.player.cx === state.player.clickTarget.x && state.player.cy === state.player.clickTarget.y) {
-        state.player.clickTarget = null;
-      } else if (!state.player.moving) {
-        dir = PlayerCtl.dirToward(state.player, state.maze, state.player.clickTarget);
-      }
-    }
-    if (dir && !state.player.moving) {
-      var res = PlayerCtl.tryStep(state.player, state.maze, dir, state.doors);
-      if (res === "wall" || res === "locked") {
-        if (!state.bumpAt || performance.now() - state.bumpAt > 350) {
-          state.bumpAt = performance.now();
-          GameAudio.bump();
-          if (res === "locked") {
-            flash = { text: "BARRED DOOR — NEED KEY 🔑", until: performance.now() + 1100 };
-          }
+  }
+  if (G.mode !== "play") return;
+  const o = boardOrigin();
+  const cx = Math.floor((mx - o.x) / o.t);
+  const cy = Math.floor((my - o.y) / o.t);
+  if (!mazeCell(L.maze, cx, cy)) return;
+  const avoidPads = new Set(L.teleports.map((p) => cellKey(p.x, p.y)));
+  const path = bfsPath(L.maze, L.door, G.hero.cx, G.hero.cy, cx, cy, avoidPads);
+  if (path && path.length > 0) {
+    G.moveQueue = path;
+    playClickSound();
+  }
+});
+
+// --- Deterministic screenshot states -------------------------------------
+function findShowcaseCorridor() {
+  let best = null;
+  for (let y = 1; y < L.maze.rows - 1; y++) {
+    let runStart = 0;
+    for (let x = 0; x < L.maze.cols; x++) {
+      const openRight = x < L.maze.cols - 1 && canStep(L.maze, null, x, y, 1);
+      if (!openRight) {
+        const len = x - runStart + 1;
+        if (len >= 5 && (!best || len > best.len)) {
+          best = { y: y, x0: runStart, x1: x, len: len };
         }
-        state.player.clickTarget = null;
+        runStart = x + 1;
       }
     }
-    if (PlayerCtl.update(state.player, dt, 5.2)) onEnterCell();
-    updateGuards(dt);
-    Hud.render(state);
   }
+  return best;
+}
 
-  function loop(ts) {
-    var dt = Math.min(0.05, (ts - lastTs) / 1000 || 0.016);
-    lastTs = ts;
-    if (state) {
-      update(dt);
-      render(ts);
-    }
-    requestAnimationFrame(loop);
-  }
-
-  document.addEventListener("keydown", function (e) {
-    keysDown[e.code] = true;
-    if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].indexOf(e.code) >= 0) e.preventDefault();
-    GameAudio.unlock();
-    if (e.code === "Space") useBreaker();
-    if (e.code === "KeyR" && state && state.playing) {
-      setupLevel(state.level - 1);
-      Hud.render(state);
-    }
+function revealExplored(fraction) {
+  const dist = bfsDistances(L.maze, null, L.start.x, L.start.y);
+  let maxD = 0;
+  dist.forEach((d) => { if (d > maxD) maxD = d; });
+  dist.forEach((d, k) => {
+    if (d <= maxD * fraction) L.visited.add(k);
   });
-  document.addEventListener("keyup", function (e) { keysDown[e.code] = false; });
-  canvas.addEventListener("click", function (e) {
-    if (!state || !state.playing) return;
-    GameAudio.unlock();
-    var rect = canvas.getBoundingClientRect();
-    var o = origin();
-    var mx = (e.clientX - rect.left) * (canvas.width / rect.width);
-    var my = (e.clientY - rect.top) * (canvas.height / rect.height);
-    var cx = Math.floor((mx - o.x) / o.cs);
-    var cy = Math.floor((my - o.y) / o.cs);
-    if (cx >= 0 && cy >= 0 && cx < state.cfg.cols && cy < state.cfg.rows) {
-      state.player.clickTarget = { x: cx, y: cy };
-    }
-  });
+}
 
-  // Demo / screenshot states: real game states rendered by the real code.
-  function shotMode() {
-    var params = new URLSearchParams(window.location.search);
-    return params.get("shot");
+function placeHeroAt(cx, cy, face) {
+  G.hero.x = cx;
+  G.hero.y = cy;
+  G.hero.cx = cx;
+  G.hero.cy = cy;
+  G.hero.face = face;
+  G.hero.moving = false;
+  markVisited(cx, cy);
+}
+
+function seedShotFx(cellX, cellY) {
+  const c = cellCenter(cellX, cellY);
+  const colors = ["#facc15", "#f472b6", "#67e8f9", "#ffffff", "#4ade80"];
+  for (let i = 0; i < 20; i++) {
+    const angle = i / 20 * Math.PI * 2;
+    const radius = c.t * (0.62 + (i % 4) * 0.15);
+    G.particles.push({
+      x: c.x + Math.cos(angle) * radius,
+      y: c.y + Math.sin(angle) * radius * 0.8,
+      vx: 0, vy: 0, size: 3.5 + (i % 3) * 2,
+      color: colors[i % colors.length],
+      life: 1, maxLife: 1, star: i % 3 === 0, rot: i * 0.7
+    });
   }
-  function poseForShot(levelIdx, opts) {
-    state = newGame();
-    state.level = levelIdx + 1;
-    state.score = opts.score;
-    state.lives = opts.lives;
-    state.totalSteps = opts.totalSteps;
-    state.playing = true;
-    setupLevel(levelIdx);
-    state.timeLeft = opts.timeLeft;
-    state.steps = opts.steps;
-    if (opts.hasKey) {
-      state.keyTaken = true; state.hasKey = true; state.doors = {};
-    }
-    if (opts.compass) { state.compass = true; state.compassTaken = true; }
-    if (opts.breaker) { state.breaker = opts.breaker; state.breakerTaken = true; }
-    // Walk the hero partway through the maze so the fog map is filled.
-    var p = state.player;
-    var midX = Math.floor(state.cfg.cols * opts.fracX);
-    var midY = Math.floor(state.cfg.rows * opts.fracY);
-    p.cx = midX; p.cy = midY; p.px = midX; p.py = midY; p.tx = midX; p.ty = midY;
-    p.facing = 1;
-    for (var y = 0; y < state.cfg.rows; y++) {
-      for (var x = 0; x < state.cfg.cols; x++) {
-        if (x <= midX + 2 || (x + y) % 3 === 0) MiniMap.reveal(state.map, x, y, 1);
+  G.trail = [];
+  for (let i = 0; i < 10; i++) {
+    G.trail.push({ x: c.x - (i + 1) * c.t * 0.16, y: c.y + c.t * 0.22 + Math.sin(i) * 4 });
+  }
+}
+
+function findConeCell(avoidX, avoidY) {
+  // A mid-board cell with a clear three-cell sight line to the left, used to
+  // stage a sentry and its vision cone away from the board edges.
+  for (let y = 2; y < L.maze.rows - 2; y++) {
+    for (let x = L.maze.cols - 3; x >= 3; x--) {
+      if (Math.abs(x - avoidX) + Math.abs(y - avoidY) < 5) continue;
+      let clear = true;
+      let cx = x;
+      for (let i = 0; i < 3; i++) {
+        if (!canStep(L.maze, null, cx, y, 3)) { clear = false; break; }
+        cx--;
       }
+      if (clear) return { x: x, y: y };
     }
-    MiniMap.reveal(state.map, p.cx, p.cy, 3);
-    flash = opts.flash ? { text: opts.flash, until: performance.now() + 60000 } : null;
-    Hud.render(state);
-    render(performance.now());
   }
+  return null;
+}
 
-  var shot = shotMode();
-  if (shot === "title") {
-    poseForShot(0, { score: 0, lives: 3, totalSteps: 0, timeLeft: 90, steps: 0, fracX: 0.1, fracY: 0.8 });
-    state.playing = false;
-    Hud.showTitle(startGame);
-  } else if (shot === "cover") {
-    poseForShot(2, { score: 1840, lives: 3, totalSteps: 96, timeLeft: 74, steps: 41, hasKey: true, compass: true, breaker: 1, fracX: 0.45, fracY: 0.45, flash: "KEY FOUND! 🔑" });
-    state.playing = false;
-  } else if (shot === "play") {
-    poseForShot(4, { score: 3120, lives: 2, totalSteps: 210, timeLeft: 58, steps: 63, compass: true, breaker: 1, fracX: 0.35, fracY: 0.55, flash: "LEVEL 5" });
-    state.playing = false;
-  } else if (shot === "win") {
-    poseForShot(4, { score: 4685, lives: 3, totalSteps: 268, timeLeft: 47, steps: 71, hasKey: true, compass: true, breaker: 1, fracX: 0.8, fracY: 0.2 });
-    state.playing = false; state.won = true;
-    Hud.showWin(state, startGame);
-  } else {
-    state = newGame();
+function stageSentry(sentry, cell, face, alert) {
+  if (!sentry || !cell) return;
+  sentry.x = cell.x;
+  sentry.y = cell.y;
+  sentry.cx = cell.x;
+  sentry.cy = cell.y;
+  sentry.face = face;
+  sentry.alert = alert;
+}
+
+function setupShot(shot) {
+  G.shot = shot;
+  G.animTime = 1.7;
+  if (shot === 1) {
+    // Cover: Sunset Lagoon mid-action, key just grabbed, crab cone closing in.
+    G.levelIdx = 3;
+    G.score = 4850;
+    G.steps = 87;
+    G.gemsGot = 21;
+    G.lives = 3;
+    setupLevel(3);
+    G.combo = 3;
+    G.bestCombo = 3;
+    L.hasKey = true;
+    if (L.door) L.door.open = true;
+    L.gems = L.gems.slice(3);
+    revealExplored(0.78);
+    const corridor = findShowcaseCorridor();
+    if (corridor) {
+      const heroX = corridor.x0 + 1;
+      placeHeroAt(heroX, corridor.y, 1);
+      stageSentry(L.sentries[0],
+        { x: Math.min(corridor.x1, heroX + 3), y: corridor.y }, 3, true);
+      stageSentry(L.sentries[1], findConeCell(heroX, corridor.y), 3, false);
+      seedShotFx(heroX, corridor.y);
+      addPopup(heroX, corridor.y, "+250", "#fde047", 36, -0.35);
+      addPopup(heroX, corridor.y, "COMBO x3", "#f9a8d4", 27, 0.95);
+    }
+    G.timeLeft = 74;
+    G.levelTimeTotal = 135;
+    showBanner("KEY FOUND!");
+    G.bannerT = 2.4;
+    G.mode = "play";
+  } else if (shot === 2) {
+    G.levelIdx = 0;
+    G.score = 0;
+    G.steps = 0;
+    G.gemsGot = 0;
+    G.lives = 3;
     setupLevel(0);
-    Hud.render(state);
-    Hud.showTitle(startGame);
+    revealExplored(0.35);
+    G.timeLeft = 105;
+    G.levelTimeTotal = 105;
+    G.mode = "title";
+  } else if (shot === 3) {
+    // Crystal Grotto: hero on the star switch, barred door just opened.
+    G.levelIdx = 2;
+    G.score = 2640;
+    G.steps = 54;
+    G.gemsGot = 13;
+    G.lives = 3;
+    setupLevel(2);
+    G.combo = 2;
+    G.bestCombo = 2;
+    if (L.door) L.door.open = true;
+    L.gems = L.gems.slice(2);
+    revealExplored(0.86);
+    if (L.switchPos) {
+      const heroCellX = Math.min(L.maze.cols - 1, L.switchPos.x + 1);
+      placeHeroAt(heroCellX, L.switchPos.y, 3);
+      seedShotFx(L.switchPos.x, L.switchPos.y);
+      addPopup(L.switchPos.x, L.switchPos.y, "+150", "#fde047", 34, -0.4);
+      stageSentry(L.sentries[0], findConeCell(L.switchPos.x, L.switchPos.y), 3, true);
+      stageSentry(L.sentries[1], { x: 2, y: 4 }, 1, false);
+    }
+    G.timeLeft = 92;
+    G.levelTimeTotal = 125;
+    showBanner("GATE OPEN!");
+    G.bannerT = 2.4;
+    G.mode = "play";
+  } else if (shot === 4) {
+    G.levelIdx = 5;
+    G.score = 12840;
+    G.steps = 412;
+    G.gemsGot = 47;
+    G.lives = 3;
+    G.bestCombo = 5;
+    G.levelScores = [1620, 1980, 2140, 2380, 2260, 2460];
+    G.levelStats = LEVELS.map((lv, i) => ({
+      gems: lv.gems - (i % 3), steps: 58 + i * 11, timeUsed: 74 + i * 9, bonus: 700 + i * 60
+    }));
+    setupLevel(5);
+    revealExplored(0.9);
+    G.timeLeft = 96;
+    G.levelTimeTotal = 160;
+    G.mode = "win";
   }
-  requestAnimationFrame(loop);
-})();
+}
+
+function bootGame() {
+  const params = new URLSearchParams(window.location.search);
+  const shot = Number(params.get("shot") || 0);
+  if (shot >= 1 && shot <= 4) {
+    setupShot(shot);
+  } else {
+    G.lives = DIFFICULTIES[G.difficulty].lives;
+    setupLevel(0);
+    G.timeLeft = G.levelTimeTotal;
+    G.mode = "title";
+  }
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (!G.shot) {
+      G.animTime += dt;
+      updateGame(dt);
+    }
+    drawScene();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+
+bootGame();

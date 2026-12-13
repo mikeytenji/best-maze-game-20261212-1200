@@ -1,96 +1,161 @@
-"use strict";
-window.MazeGen = (function () {
-  function mulberry(seed) {
-    var a = seed >>> 0;
-    return function () {
-      a |= 0; a = (a + 0x6D2B79F5) | 0;
-      var t = Math.imul(a ^ (a >>> 15), 1 | a);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
+// Seeded maze generation and grid pathfinding for Coral Circuit.
+// Directions are indexed 0=up, 1=right, 2=down, 3=left everywhere.
+const DIRS = [
+  { x: 0, y: -1, name: "up" },
+  { x: 1, y: 0, name: "right" },
+  { x: 0, y: 1, name: "down" },
+  { x: -1, y: 0, name: "left" }
+];
+
+function seededRng(seed) {
+  let a = seed >>> 0;
+  return function nextRandom() {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function cellKey(x, y) {
+  return x + "," + y;
+}
+
+function hashCell(x, y, salt) {
+  let h = (x * 374761393 + y * 668265263 + (salt || 0) * 974634211) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+function generateMaze(cols, rows, seed) {
+  const rand = seededRng(seed);
+  const cells = [];
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      cells.push({ x: x, y: y, walls: [true, true, true, true], seen: false });
+    }
   }
-  // Recursive-backtracker maze on a cell grid; walls stored per cell.
-  function generate(cols, rows, seed) {
-    var rand = mulberry(seed || 12345);
-    var cells = [];
-    var x, y, i;
-    for (y = 0; y < rows; y++) {
-      for (x = 0; x < cols; x++) {
-        cells.push({ x: x, y: y, visited: false, walls: { N: true, E: true, S: true, W: true } });
+  const at = (x, y) => cells[y * cols + x];
+  const stack = [at(0, rows - 1)];
+  stack[0].seen = true;
+  while (stack.length > 0) {
+    const cur = stack[stack.length - 1];
+    const options = [];
+    for (let d = 0; d < 4; d++) {
+      const nx = cur.x + DIRS[d].x;
+      const ny = cur.y + DIRS[d].y;
+      if (nx >= 0 && ny >= 0 && nx < cols && ny < rows && !at(nx, ny).seen) {
+        options.push(d);
       }
     }
-    function at(cx, cy) {
-      if (cx < 0 || cy < 0 || cx >= cols || cy >= rows) return null;
-      return cells[cy * cols + cx];
+    if (options.length === 0) {
+      stack.pop();
+      continue;
     }
-    var stack = [at(0, 0)];
-    stack[0].visited = true;
-    var dirs = [
-      { dx: 0, dy: -1, wall: "N", opp: "S" },
-      { dx: 1, dy: 0, wall: "E", opp: "W" },
-      { dx: 0, dy: 1, wall: "S", opp: "N" },
-      { dx: -1, dy: 0, wall: "W", opp: "E" }
-    ];
-    while (stack.length) {
-      var cur = stack[stack.length - 1];
-      var options = [];
-      for (i = 0; i < dirs.length; i++) {
-        var n = at(cur.x + dirs[i].dx, cur.y + dirs[i].dy);
-        if (n && !n.visited) options.push({ dir: dirs[i], cell: n });
-      }
-      if (!options.length) { stack.pop(); continue; }
-      var pick = options[Math.floor(rand() * options.length)];
-      cur.walls[pick.dir.wall] = false;
-      pick.cell.walls[pick.dir.opp] = false;
-      pick.cell.visited = true;
-      stack.push(pick.cell);
-    }
-    // Braid: knock out a few extra walls so routes loop and shortcuts exist.
-    var extra = Math.floor(cols * rows * 0.07);
-    for (i = 0; i < extra; i++) {
-      var c = cells[Math.floor(rand() * cells.length)];
-      var d = dirs[Math.floor(rand() * dirs.length)];
-      var nb = at(c.x + d.dx, c.y + d.dy);
-      if (nb) { c.walls[d.wall] = false; nb.walls[d.opp] = false; }
-    }
-    return { cols: cols, rows: rows, cells: cells, at: at, rand: rand };
+    const d = options[Math.floor(rand() * options.length)];
+    const nxt = at(cur.x + DIRS[d].x, cur.y + DIRS[d].y);
+    cur.walls[d] = false;
+    nxt.walls[(d + 2) % 4] = false;
+    nxt.seen = true;
+    stack.push(nxt);
   }
-  // Breadth-first shortest path length (in cells) between two cells.
-  function distance(maze, sx, sy, tx, ty) {
-    var seen = {};
-    var queue = [{ x: sx, y: sy, d: 0 }];
-    seen[sx + "," + sy] = true;
-    while (queue.length) {
-      var cur = queue.shift();
-      if (cur.x === tx && cur.y === ty) return cur.d;
-      var cell = maze.at(cur.x, cur.y);
-      var steps = [
-        { dx: 0, dy: -1, wall: "N" }, { dx: 1, dy: 0, wall: "E" },
-        { dx: 0, dy: 1, wall: "S" }, { dx: -1, dy: 0, wall: "W" }
-      ];
-      for (var i = 0; i < steps.length; i++) {
-        if (cell.walls[steps[i].wall]) continue;
-        var nx = cur.x + steps[i].dx, ny = cur.y + steps[i].dy;
-        var key = nx + "," + ny;
-        if (!seen[key] && maze.at(nx, ny)) {
-          seen[key] = true;
-          queue.push({ x: nx, y: ny, d: cur.d + 1 });
-        }
-      }
-    }
-    return 9999;
+  // Knock out a few extra walls so the maze has loops to dodge sentries in.
+  const loops = Math.floor(cols * rows / 14);
+  for (let i = 0; i < loops; i++) {
+    const x = 1 + Math.floor(rand() * (cols - 2));
+    const y = 1 + Math.floor(rand() * (rows - 2));
+    const d = Math.floor(rand() * 4);
+    const nx = x + DIRS[d].x;
+    const ny = y + DIRS[d].y;
+    at(x, y).walls[d] = false;
+    at(nx, ny).walls[(d + 2) % 4] = false;
   }
-  // Farthest reachable cell from a start (used for key / exit placement).
-  function farthest(maze, sx, sy, avoid) {
-    var best = { x: sx, y: sy, d: -1 };
-    for (var y = 0; y < maze.rows; y++) {
-      for (var x = 0; x < maze.cols; x++) {
-        if (avoid && x === avoid.x && y === avoid.y) continue;
-        var d = distance(maze, sx, sy, x, y);
-        if (d > best.d && d < 9000) best = { x: x, y: y, d: d };
+  return { cols: cols, rows: rows, cells: cells, seed: seed };
+}
+
+function mazeCell(maze, x, y) {
+  if (x < 0 || y < 0 || x >= maze.cols || y >= maze.rows) return null;
+  return maze.cells[y * maze.cols + x];
+}
+
+function doorBlocksEdge(door, x, y, nx, ny) {
+  if (!door || door.open) return false;
+  const forward = door.ax === x && door.ay === y && door.bx === nx && door.by === ny;
+  const backward = door.ax === nx && door.ay === ny && door.bx === x && door.by === y;
+  return forward || backward;
+}
+
+function canStep(maze, door, x, y, dir) {
+  const cell = mazeCell(maze, x, y);
+  if (!cell || cell.walls[dir]) return false;
+  const nx = x + DIRS[dir].x;
+  const ny = y + DIRS[dir].y;
+  if (!mazeCell(maze, nx, ny)) return false;
+  return !doorBlocksEdge(door, x, y, nx, ny);
+}
+
+function bfsDistances(maze, door, sx, sy) {
+  const dist = new Map();
+  const queue = [{ x: sx, y: sy }];
+  dist.set(cellKey(sx, sy), 0);
+  for (let head = 0; head < queue.length; head++) {
+    const cur = queue[head];
+    const d0 = dist.get(cellKey(cur.x, cur.y));
+    for (let d = 0; d < 4; d++) {
+      if (!canStep(maze, door, cur.x, cur.y, d)) continue;
+      const nx = cur.x + DIRS[d].x;
+      const ny = cur.y + DIRS[d].y;
+      const k = cellKey(nx, ny);
+      if (!dist.has(k)) {
+        dist.set(k, d0 + 1);
+        queue.push({ x: nx, y: ny });
       }
     }
-    return best;
   }
-  return { generate: generate, distance: distance, farthest: farthest, mulberry: mulberry };
-})();
+  return dist;
+}
+
+function bfsPath(maze, door, sx, sy, tx, ty, avoid) {
+  if (sx === tx && sy === ty) return [];
+  const prev = new Map();
+  const queue = [{ x: sx, y: sy }];
+  prev.set(cellKey(sx, sy), null);
+  for (let head = 0; head < queue.length; head++) {
+    const cur = queue[head];
+    if (cur.x === tx && cur.y === ty) break;
+    for (let d = 0; d < 4; d++) {
+      if (!canStep(maze, door, cur.x, cur.y, d)) continue;
+      const nx = cur.x + DIRS[d].x;
+      const ny = cur.y + DIRS[d].y;
+      const k = cellKey(nx, ny);
+      if (avoid && avoid.has(k) && !(nx === tx && ny === ty)) continue;
+      if (!prev.has(k)) {
+        prev.set(k, cur);
+        queue.push({ x: nx, y: ny });
+      }
+    }
+  }
+  if (!prev.has(cellKey(tx, ty))) return null;
+  const path = [];
+  let cur = { x: tx, y: ty };
+  while (cur && !(cur.x === sx && cur.y === sy)) {
+    path.unshift({ x: cur.x, y: cur.y });
+    cur = prev.get(cellKey(cur.x, cur.y));
+  }
+  return path;
+}
+
+function farthestCell(dist, exclude) {
+  let best = null;
+  let bestD = -1;
+  dist.forEach((d, k) => {
+    if (exclude && exclude.has(k)) return;
+    if (d > bestD) {
+      bestD = d;
+      const parts = k.split(",");
+      best = { x: Number(parts[0]), y: Number(parts[1]), dist: d };
+    }
+  });
+  return best;
+}
